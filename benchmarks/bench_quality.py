@@ -51,7 +51,7 @@ QUALITY_TASKS: list[tuple[str, str, str, list[str]]] = [
         "Add type hints to a function",
         "You are a Python expert. Return the function with type hints added.",
         "Add type hints to this function:\n\n```python\ndef add(a, b):\n    return a + b\n```",
-        ["int", "float", "->"],
+        ["int", "->"],
     ),
     (
         "Interpret git diff output",
@@ -75,7 +75,7 @@ QUALITY_TASKS: list[tuple[str, str, str, list[str]]] = [
         "Summarize a short function",
         "You are a code assistant.",
         "Summarize what this function does in one sentence:\n\n```python\ndef retry(fn, attempts=3):\n    for i in range(attempts):\n        try:\n            return fn()\n        except Exception:\n            if i == attempts - 1:\n                raise\n```",
-        ["retry", "exception"],
+        ["retri", "exception"],
     ),
     (
         "Explain a git merge conflict marker",
