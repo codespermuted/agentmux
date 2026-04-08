@@ -1,6 +1,7 @@
 """agentmux — Token-efficient model router for Claude."""
 
 from .classifier import ClassificationResult, classify_rule_based, classify_with_llm
+from .compaction import CompactionResult, compact
 from .config import (
     HAIKU,
     MODEL_TABLE,
@@ -15,6 +16,7 @@ from .router import AgentMux, UsageRecord, UsageStats
 __all__ = [
     "AgentMux",
     "ClassificationResult",
+    "CompactionResult",
     "HAIKU",
     "MODEL_TABLE",
     "ModelSpec",
@@ -26,4 +28,5 @@ __all__ = [
     "UsageStats",
     "classify_rule_based",
     "classify_with_llm",
+    "compact",
 ]
