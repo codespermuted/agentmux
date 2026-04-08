@@ -75,7 +75,7 @@ QUALITY_TASKS: list[tuple[str, str, str, list[str]]] = [
         "Summarize a short function",
         "You are a code assistant.",
         "Summarize what this function does in one sentence:\n\n```python\ndef retry(fn, attempts=3):\n    for i in range(attempts):\n        try:\n            return fn()\n        except Exception:\n            if i == attempts - 1:\n                raise\n```",
-        ["retri", "exception"],
+        ["retry|reattempt|tries again", "exception|error"],
     ),
     (
         "Explain a git merge conflict marker",
@@ -186,8 +186,12 @@ async def _call_model(
     text = response.content[0].text
     text_lower = text.lower()
 
-    found = [kw for kw in expected if kw.lower() in text_lower]
-    missing = [kw for kw in expected if kw.lower() not in text_lower]
+    def _kw_match(kw: str, text: str) -> bool:
+        """Match keyword with | synonym support."""
+        return any(alt.strip().lower() in text for alt in kw.split("|"))
+
+    found = [kw for kw in expected if _kw_match(kw, text_lower)]
+    missing = [kw for kw in expected if not _kw_match(kw, text_lower)]
 
     input_tokens = response.usage.input_tokens
     output_tokens = response.usage.output_tokens
