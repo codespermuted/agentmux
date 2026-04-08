@@ -1,5 +1,6 @@
 """agentmux — Token-efficient model router for Claude."""
 
+from .agent import mux_query, recommend_model
 from .classifier import ClassificationResult, classify_rule_based, classify_with_llm
 from .compaction import CompactionResult, compact
 from .config import (
@@ -29,4 +30,6 @@ __all__ = [
     "classify_rule_based",
     "classify_with_llm",
     "compact",
+    "mux_query",
+    "recommend_model",
 ]
