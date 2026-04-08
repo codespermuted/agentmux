@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark: "always Sonnet" vs "agentmux routing".
+"""Benchmark: agentmux routing vs always-Sonnet (Pro) and always-Opus (Max).
 
 Dry-run mode (default): no API calls, estimates cost from token assumptions.
 Live mode (--live): actually calls the API and measures real latency/tokens.
@@ -13,10 +13,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from agentmux.classifier import classify_rule_based
-from agentmux.config import HAIKU, SONNET, ModelSpec, MuxConfig, Tier
+from agentmux.config import HAIKU, OPUS, SONNET, ModelSpec, MuxConfig, Tier
 
 # ── Benchmark prompts ───────────────────────────────────────────────────────
 # Each entry: (prompt, expected_tier, estimated_input_tokens, estimated_output_tokens)
@@ -73,8 +71,6 @@ PROMPTS: list[tuple[str, str, int, int]] = [
     ("refactor and restructure the data models across src/a.py src/b.py src/c.py", "heavy", 900, 3000),
 
     # ── MEDIUM tasks (single-file work, tests, bug fixes) ───────────────────
-    # These are uncertain for rule-based → would go to LLM fallback.
-    # In dry-run we mark them as expected "medium".
     ("write unit tests for the UserService class", "medium", 300, 1500),
     ("fix the off-by-one bug in the pagination logic", "medium", 200, 500),
     ("add input validation to the /api/users endpoint", "medium", 200, 800),
@@ -103,12 +99,13 @@ class BenchmarkRow:
     confidence: float
     correct: bool
     mux_model: str
-    baseline_model: str
     est_input_tokens: int
     est_output_tokens: int
     mux_cost: float
-    baseline_cost: float
-    savings_pct: float
+    baseline_sonnet_cost: float
+    baseline_opus_cost: float
+    savings_vs_sonnet_pct: float
+    savings_vs_opus_pct: float
 
 
 def _tier_to_model(tier_str: str | None, config: MuxConfig) -> ModelSpec:
@@ -119,8 +116,18 @@ def _tier_to_model(tier_str: str | None, config: MuxConfig) -> ModelSpec:
     return config.tier_map[mapping[tier_str]]
 
 
+def _savings_pct(actual: float, baseline: float) -> float:
+    if baseline == 0:
+        return 0.0
+    return (1 - actual / baseline) * 100
+
+
 def run_dry_benchmark(config: MuxConfig | None = None) -> list[BenchmarkRow]:
-    """Run the benchmark in dry-run mode (no API calls)."""
+    """Run the benchmark in dry-run mode (no API calls).
+
+    Uses the provided config for mux routing. Both Sonnet and Opus
+    baselines are always computed for comparison.
+    """
     cfg = config or MuxConfig()
     rows: list[BenchmarkRow] = []
 
@@ -131,35 +138,28 @@ def run_dry_benchmark(config: MuxConfig | None = None) -> list[BenchmarkRow]:
             classified = result.tier.value
             confidence = result.confidence
         else:
-            # Uncertain → in real use, LLM fallback would classify.
-            # For dry-run, assume fallback correctly classifies as expected tier.
             classified = None
             confidence = 0.0
 
-        # Determine if classification is correct
+        # Classification correctness
         if classified is None:
-            # Uncertain is acceptable — safety says route UP, so not a failure
-            # unless expected was LIGHT and we'd route to MEDIUM/HEAVY (which is fine cost-wise)
-            correct = True  # conservative: uncertain triggers LLM, assumed correct
+            correct = True  # uncertain → LLM fallback, assumed correct
         else:
             correct = classified == expected_tier
 
-        # Cost calculation
+        # Mux cost
         if classified is not None:
             mux_spec = _tier_to_model(classified, cfg)
         else:
-            # Uncertain → fallback model (Sonnet) + tiny Haiku classification cost
             mux_spec = cfg.fallback_model
 
         mux_cost = mux_spec.estimate_cost(est_in, est_out)
-        baseline_cost = cfg.baseline_model.estimate_cost(est_in, est_out)
-
-        # Add Haiku classification cost for uncertain prompts
         if classified is None:
-            haiku_classify_cost = HAIKU.estimate_cost(est_in, 10)
-            mux_cost += haiku_classify_cost
+            mux_cost += HAIKU.estimate_cost(est_in, 10)  # classification cost
 
-        savings = (1 - mux_cost / baseline_cost) * 100 if baseline_cost > 0 else 0.0
+        # Both baselines
+        baseline_sonnet = SONNET.estimate_cost(est_in, est_out)
+        baseline_opus = OPUS.estimate_cost(est_in, est_out)
 
         rows.append(BenchmarkRow(
             prompt=prompt,
@@ -168,12 +168,13 @@ def run_dry_benchmark(config: MuxConfig | None = None) -> list[BenchmarkRow]:
             confidence=confidence,
             correct=correct,
             mux_model=mux_spec.model_id,
-            baseline_model=cfg.baseline_model.model_id,
             est_input_tokens=est_in,
             est_output_tokens=est_out,
             mux_cost=mux_cost,
-            baseline_cost=baseline_cost,
-            savings_pct=savings,
+            baseline_sonnet_cost=baseline_sonnet,
+            baseline_opus_cost=baseline_opus,
+            savings_vs_sonnet_pct=_savings_pct(mux_cost, baseline_sonnet),
+            savings_vs_opus_pct=_savings_pct(mux_cost, baseline_opus),
         ))
 
     return rows
@@ -195,66 +196,75 @@ def _colored_tier(tier: str | None) -> str:
 
 
 def print_report(rows: list[BenchmarkRow]) -> None:
-    """Print a human-readable benchmark report."""
+    """Print a human-readable benchmark report with dual baselines."""
     total = len(rows)
     correct = sum(1 for r in rows if r.correct)
     total_mux = sum(r.mux_cost for r in rows)
-    total_baseline = sum(r.baseline_cost for r in rows)
-    overall_savings = (1 - total_mux / total_baseline) * 100 if total_baseline > 0 else 0.0
+    total_sonnet = sum(r.baseline_sonnet_cost for r in rows)
+    total_opus = sum(r.baseline_opus_cost for r in rows)
+    save_vs_sonnet = _savings_pct(total_mux, total_sonnet)
+    save_vs_opus = _savings_pct(total_mux, total_opus)
 
     # Tier breakdown
     tier_counts: dict[str, int] = {"light": 0, "medium": 0, "heavy": 0, "uncertain": 0}
     for r in rows:
-        key = r.classified_tier if r.classified_tier else "uncertain"
-        tier_counts[key] += 1
+        tier_counts[r.classified_tier or "uncertain"] += 1
 
     # Header
-    print(f"\n{_BOLD}{'=' * 100}{_RESET}")
+    print(f"\n{_BOLD}{'=' * 120}{_RESET}")
     print(f"{_BOLD}  agentmux Routing Benchmark — Dry Run{_RESET}")
-    print(f"{_BOLD}{'=' * 100}{_RESET}\n")
+    print(f"{_BOLD}{'=' * 120}{_RESET}\n")
 
     # Per-task table
     print(f"  {'#':>3}  {'Classified':>10}  {'Expected':>8}  {'Conf':>5}  "
-          f"{'Mux Cost':>10}  {'Baseline':>10}  {'Saved':>7}  Prompt")
+          f"{'Mux Cost':>10}  {'vs Sonnet':>10}  {'vs Opus':>10}  "
+          f"{'Save/S':>7}  {'Save/O':>7}  Prompt")
     print(f"  {'─' * 3}  {'─' * 10}  {'─' * 8}  {'─' * 5}  "
-          f"{'─' * 10}  {'─' * 10}  {'─' * 7}  {'─' * 40}")
+          f"{'─' * 10}  {'─' * 10}  {'─' * 10}  "
+          f"{'─' * 7}  {'─' * 7}  {'─' * 40}")
 
     for i, r in enumerate(rows, 1):
         marker = " " if r.correct else "✗"
         classified_display = _colored_tier(r.classified_tier)
-        prompt_short = r.prompt[:48] + "…" if len(r.prompt) > 48 else r.prompt
+        prompt_short = r.prompt[:40] + "…" if len(r.prompt) > 40 else r.prompt
         print(
             f" {marker}{i:>3}  {classified_display:>20}  {r.expected_tier:>8}  "
             f"{r.confidence:>5.0%}  "
-            f"${r.mux_cost:>9.6f}  ${r.baseline_cost:>9.6f}  "
-            f"{r.savings_pct:>6.1f}%  {prompt_short}"
+            f"${r.mux_cost:>9.6f}  ${r.baseline_sonnet_cost:>9.6f}  ${r.baseline_opus_cost:>9.6f}  "
+            f"{r.savings_vs_sonnet_pct:>6.1f}%  {r.savings_vs_opus_pct:>6.1f}%  {prompt_short}"
         )
 
     # Summary
-    print(f"\n{_BOLD}{'─' * 100}{_RESET}")
+    print(f"\n{_BOLD}{'─' * 120}{_RESET}")
     print(f"\n  {_BOLD}Summary{_RESET}")
     print(f"  Tasks:           {total}")
     print(f"  Pass rate:       {correct}/{total} ({correct / total * 100:.1f}%)")
     print(f"  Tier breakdown:  LIGHT={tier_counts['light']}  MEDIUM={tier_counts['medium']}  "
           f"HEAVY={tier_counts['heavy']}  uncertain={tier_counts['uncertain']}")
+
     print(f"\n  {_BOLD}Cost Comparison{_RESET}")
-    print(f"  Baseline (always Sonnet): ${total_baseline:.6f}")
-    print(f"  agentmux routed:          ${total_mux:.6f}")
-    print(f"  {_BOLD}Savings:                    {overall_savings:.1f}%{_RESET}")
+    print(f"  {'':>30}  {'Cost':>12}  {'vs Mux':>8}")
+    print(f"  {'─' * 30}  {'─' * 12}  {'─' * 8}")
+    print(f"  {'agentmux routed':>30}  ${total_mux:>11.6f}  {'—':>8}")
+    print(f"  {'Baseline A (always Sonnet)':>30}  ${total_sonnet:>11.6f}  {save_vs_sonnet:>+7.1f}%")
+    print(f"  {'Baseline B (always Opus)':>30}  ${total_opus:>11.6f}  {save_vs_opus:>+7.1f}%")
 
     # Targets
     print(f"\n  {_BOLD}Targets{_RESET}")
     pass_ok = correct / total >= 0.95
-    cost_ok = overall_savings >= 40
-    print(f"  Pass rate ≥ 95%:    {'✓' if pass_ok else '✗'} ({correct / total * 100:.1f}%)")
-    print(f"  Cost reduction ≥ 40%: {'✓' if cost_ok else '✗'} ({overall_savings:.1f}%)")
+    print(f"  Pass rate ≥ 95%:              {'✓' if pass_ok else '✗'} ({correct / total * 100:.1f}%)")
+    cost_ok_s = save_vs_sonnet >= 40
+    cost_ok_o = save_vs_opus >= 40
+    print(f"  Cost reduction vs Sonnet ≥ 40%: {'✓' if cost_ok_s else '✗'} ({save_vs_sonnet:.1f}%)")
+    print(f"  Cost reduction vs Opus ≥ 40%:   {'✓' if cost_ok_o else '✗'} ({save_vs_opus:.1f}%)")
     print()
 
 
 def print_json(rows: list[BenchmarkRow]) -> None:
     """Print machine-readable JSON output."""
     total_mux = sum(r.mux_cost for r in rows)
-    total_baseline = sum(r.baseline_cost for r in rows)
+    total_sonnet = sum(r.baseline_sonnet_cost for r in rows)
+    total_opus = sum(r.baseline_opus_cost for r in rows)
     correct = sum(1 for r in rows if r.correct)
 
     output = {
@@ -262,8 +272,10 @@ def print_json(rows: list[BenchmarkRow]) -> None:
             "total_tasks": len(rows),
             "pass_rate": correct / len(rows),
             "total_mux_cost": round(total_mux, 8),
-            "total_baseline_cost": round(total_baseline, 8),
-            "savings_pct": round((1 - total_mux / total_baseline) * 100, 2) if total_baseline else 0,
+            "baseline_sonnet_cost": round(total_sonnet, 8),
+            "baseline_opus_cost": round(total_opus, 8),
+            "savings_vs_sonnet_pct": round(_savings_pct(total_mux, total_sonnet), 2),
+            "savings_vs_opus_pct": round(_savings_pct(total_mux, total_opus), 2),
         },
         "tasks": [
             {
@@ -274,8 +286,10 @@ def print_json(rows: list[BenchmarkRow]) -> None:
                 "correct": r.correct,
                 "mux_model": r.mux_model,
                 "mux_cost": round(r.mux_cost, 8),
-                "baseline_cost": round(r.baseline_cost, 8),
-                "savings_pct": round(r.savings_pct, 2),
+                "baseline_sonnet_cost": round(r.baseline_sonnet_cost, 8),
+                "baseline_opus_cost": round(r.baseline_opus_cost, 8),
+                "savings_vs_sonnet_pct": round(r.savings_vs_sonnet_pct, 2),
+                "savings_vs_opus_pct": round(r.savings_vs_opus_pct, 2),
             }
             for r in rows
         ],

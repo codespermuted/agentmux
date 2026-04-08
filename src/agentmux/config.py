@@ -87,3 +87,19 @@ class MuxConfig:
     classifier_model: ModelSpec = field(default=HAIKU)
     baseline_model: ModelSpec = field(default=SONNET)
     verbose: bool = False
+
+    @classmethod
+    def for_sonnet_users(cls) -> MuxConfig:
+        """Preset for Pro users: LIGHT=Haiku, MEDIUM=Sonnet, HEAVY=Sonnet."""
+        return cls(
+            tier_map={Tier.LIGHT: HAIKU, Tier.MEDIUM: SONNET, Tier.HEAVY: SONNET},
+            baseline_model=SONNET,
+        )
+
+    @classmethod
+    def for_opus_users(cls) -> MuxConfig:
+        """Preset for Max users: LIGHT=Haiku, MEDIUM=Sonnet, HEAVY=Opus."""
+        return cls(
+            tier_map={Tier.LIGHT: HAIKU, Tier.MEDIUM: SONNET, Tier.HEAVY: OPUS},
+            baseline_model=OPUS,
+        )
