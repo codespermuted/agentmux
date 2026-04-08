@@ -51,14 +51,14 @@ HAIKU = ModelSpec(
 )
 
 SONNET = ModelSpec(
-    model_id="claude-sonnet-4-6-20260320",
+    model_id="claude-sonnet-4-6",
     input_cost_per_mtok=3.00,
     output_cost_per_mtok=15.00,
     cache_read_cost_per_mtok=0.30,
 )
 
 OPUS = ModelSpec(
-    model_id="claude-opus-4-6-20260320",
+    model_id="claude-opus-4-6",
     input_cost_per_mtok=15.00,
     output_cost_per_mtok=75.00,
     cache_read_cost_per_mtok=1.50,

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Quality benchmark: Haiku vs Sonnet on LIGHT tasks.
+"""Quality benchmark: Haiku vs Sonnet vs Opus on LIGHT tasks.
 
-Validates that routing LIGHT tasks to Haiku doesn't degrade output quality.
+Validates that routing LIGHT tasks to cheaper models doesn't degrade output quality.
 Each task defines expected_contains keywords that a correct response must include.
 
 Usage:
-    python benchmarks/bench_quality.py              # dry-run (structure only)
-    python benchmarks/bench_quality.py --live        # real API calls
-    python benchmarks/bench_quality.py --live --json # machine-readable
+    python benchmarks/bench_quality.py                  # dry-run (structure only)
+    python benchmarks/bench_quality.py --live            # real API calls (all 3 models)
+    python benchmarks/bench_quality.py --live --skip-opus # skip Opus
+    python benchmarks/bench_quality.py --live --haiku-only # Haiku only
+    python benchmarks/bench_quality.py --live --json      # machine-readable
 """
 
 from __future__ import annotations
@@ -16,12 +18,12 @@ import argparse
 import asyncio
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from agentmux.config import HAIKU, SONNET, ModelSpec
+from agentmux.config import HAIKU, SONNET, OPUS, ModelSpec
 
 # ── Quality tasks ───────────────────────────────────────────────────────────
 # (description, system, user_prompt, expected_contains)
@@ -92,6 +94,8 @@ QUALITY_TASKS: list[tuple[str, str, str, list[str]]] = [
 
 # ── Data types ──────────────────────────────────────────────────────────────
 
+_SKIP_RESULT_SENTINEL = "(skipped)"
+
 
 @dataclass
 class ModelResult:
@@ -104,19 +108,45 @@ class ModelResult:
     output_tokens: int
     cost: float
     response_text: str = ""
+    skipped: bool = False
 
 
 @dataclass
 class QualityRow:
-    """Quality comparison for a single task."""
+    """Quality comparison for a single task across all models."""
 
     task_desc: str
     expected_contains: list[str]
     haiku: ModelResult
-    sonnet: ModelResult
+    sonnet: ModelResult | None = None
+    opus: ModelResult | None = None
 
 
 # ── Live execution ──────────────────────────────────────────────────────────
+
+_BOLD = "\033[1m"
+_GREEN = "\033[92m"
+_RED = "\033[91m"
+_YELLOW = "\033[93m"
+_DIM = "\033[2m"
+_RESET = "\033[0m"
+
+_DELAY_BETWEEN_CALLS = 3  # seconds between API calls
+_RETRY_DELAY = 10  # seconds to wait on 429/529 before single retry
+
+
+def _skip_result(model: ModelSpec) -> ModelResult:
+    """Return a SKIP result for a model that failed after retry."""
+    return ModelResult(
+        model_id=model.model_id,
+        passed=False,
+        keywords_found=[],
+        keywords_missing=[],
+        output_tokens=0,
+        cost=0.0,
+        response_text=_SKIP_RESULT_SENTINEL,
+        skipped=True,
+    )
 
 
 async def _call_model(
@@ -124,17 +154,35 @@ async def _call_model(
     system: str,
     prompt: str,
     expected: list[str],
+    task_idx: int,
+    total_calls: int,
+    task_desc: str,
 ) -> ModelResult:
     """Call a model and check response against expected keywords."""
     import anthropic
 
+    label = model.model_id.split("-")[1].capitalize()  # Haiku/Sonnet/Opus
+    prefix = f"  [{task_idx}/{total_calls}] {label:<6} - {task_desc[:45]:<45}"
+
     client = anthropic.AsyncAnthropic()
-    response = await client.messages.create(
-        model=model.model_id,
-        max_tokens=512,
-        system=system,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    for attempt in range(2):  # 1 try + 1 retry
+        try:
+            response = await client.messages.create(
+                model=model.model_id,
+                max_tokens=512,
+                system=system,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            break
+        except anthropic.APIStatusError as e:
+            if e.status_code in (429, 529) and attempt == 0:
+                print(f"{prefix} {_YELLOW}RETRY{_RESET} ({e.status_code}, wait {_RETRY_DELAY}s)", flush=True)
+                await asyncio.sleep(_RETRY_DELAY)
+                continue
+            # Second attempt failed or non-retryable error
+            print(f"{prefix} {_YELLOW}SKIP{_RESET} ({e.status_code})", flush=True)
+            return _skip_result(model)
+
     text = response.content[0].text
     text_lower = text.lower()
 
@@ -144,10 +192,14 @@ async def _call_model(
     input_tokens = response.usage.input_tokens
     output_tokens = response.usage.output_tokens
     cost = model.estimate_cost(input_tokens, output_tokens)
+    passed = len(missing) == 0
+
+    status = f"{_GREEN}PASS{_RESET}" if passed else f"{_RED}FAIL{_RESET} (miss: {', '.join(missing[:3])})"
+    print(f"{prefix} {status}", flush=True)
 
     return ModelResult(
         model_id=model.model_id,
-        passed=len(missing) == 0,
+        passed=passed,
         keywords_found=found,
         keywords_missing=missing,
         output_tokens=output_tokens,
@@ -156,20 +208,39 @@ async def _call_model(
     )
 
 
-async def run_live() -> list[QualityRow]:
-    """Run all quality tasks against both Haiku and Sonnet."""
+async def run_live(
+    *,
+    skip_sonnet: bool = False,
+    skip_opus: bool = False,
+) -> list[QualityRow]:
+    """Run all quality tasks against selected models sequentially."""
+    models_to_run: list[tuple[str, ModelSpec]] = [("haiku", HAIKU)]
+    if not skip_sonnet:
+        models_to_run.append(("sonnet", SONNET))
+    if not skip_opus:
+        models_to_run.append(("opus", OPUS))
+
+    total_calls = len(QUALITY_TASKS) * len(models_to_run)
+    call_idx = 0
     rows: list[QualityRow] = []
 
+    print(f"\n{_BOLD}  Running {total_calls} API calls ({len(QUALITY_TASKS)} tasks x {len(models_to_run)} models)...{_RESET}\n", flush=True)
+
     for desc, system, prompt, expected in QUALITY_TASKS:
-        haiku_result, sonnet_result = await asyncio.gather(
-            _call_model(HAIKU, system, prompt, expected),
-            _call_model(SONNET, system, prompt, expected),
-        )
+        results: dict[str, ModelResult] = {}
+        for name, model in models_to_run:
+            call_idx += 1
+            result = await _call_model(model, system, prompt, expected, call_idx, total_calls, desc)
+            results[name] = result
+            if call_idx < total_calls:
+                await asyncio.sleep(_DELAY_BETWEEN_CALLS)
+
         rows.append(QualityRow(
             task_desc=desc,
             expected_contains=expected,
-            haiku=haiku_result,
-            sonnet=sonnet_result,
+            haiku=results["haiku"],
+            sonnet=results.get("sonnet"),
+            opus=results.get("opus"),
         ))
 
     return rows
@@ -190,7 +261,7 @@ def _dry_model_result(model: ModelSpec, expected: list[str]) -> ModelResult:
     )
 
 
-def run_dry() -> list[QualityRow]:
+def run_dry(*, skip_sonnet: bool = False, skip_opus: bool = False) -> list[QualityRow]:
     """Return placeholder rows without API calls."""
     rows: list[QualityRow] = []
     for desc, _system, _prompt, expected in QUALITY_TASKS:
@@ -198,79 +269,141 @@ def run_dry() -> list[QualityRow]:
             task_desc=desc,
             expected_contains=expected,
             haiku=_dry_model_result(HAIKU, expected),
-            sonnet=_dry_model_result(SONNET, expected),
+            sonnet=None if skip_sonnet else _dry_model_result(SONNET, expected),
+            opus=None if skip_opus else _dry_model_result(OPUS, expected),
         ))
     return rows
 
 
 # ── Reporting ───────────────────────────────────────────────────────────────
 
-_BOLD = "\033[1m"
-_GREEN = "\033[92m"
-_RED = "\033[91m"
-_DIM = "\033[2m"
-_RESET = "\033[0m"
+
+def _status_str(result: ModelResult | None) -> str:
+    if result is None:
+        return f"{_DIM} --  {_RESET}"
+    if result.skipped:
+        return f"{_YELLOW}SKIP{_RESET}"
+    return f"{_GREEN}PASS{_RESET}" if result.passed else f"{_RED}FAIL{_RESET}"
 
 
-def _pass_str(passed: bool) -> str:
-    return f"{_GREEN}PASS{_RESET}" if passed else f"{_RED}FAIL{_RESET}"
+def _cost_str(result: ModelResult | None) -> str:
+    if result is None:
+        return f"{'--':>10}"
+    return f"${result.cost:>9.6f}"
 
 
 def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
     """Print a human-readable quality report."""
     mode = "Dry Run" if is_dry else "Live"
+    has_sonnet = any(r.sonnet is not None for r in rows)
+    has_opus = any(r.opus is not None for r in rows)
 
-    print(f"\n{_BOLD}{'=' * 105}{_RESET}")
+    print(f"\n{_BOLD}{'=' * 120}{_RESET}")
     print(f"{_BOLD}  agentmux Quality Benchmark — {mode}{_RESET}")
-    print(f"{_BOLD}{'=' * 105}{_RESET}\n")
+    print(f"{_BOLD}{'=' * 120}{_RESET}\n")
 
     # Table header
-    print(f"  {'#':>3}  {'Task':<40}  {'Haiku':>6}  {'Sonnet':>6}  "
-          f"{'Haiku $':>10}  {'Sonnet $':>10}  Keywords")
-    print(f"  {'─' * 3}  {'─' * 40}  {'─' * 6}  {'─' * 6}  "
-          f"{'─' * 10}  {'─' * 10}  {'─' * 20}")
+    hdr = f"  {'#':>3}  {'Task':<40}  {'Haiku':>6}"
+    sep = f"  {'─' * 3}  {'─' * 40}  {'─' * 6}"
+    cost_hdr = f"  {'Haiku $':>10}"
+    cost_sep = f"  {'─' * 10}"
+    if has_sonnet:
+        hdr += f"  {'Sonnet':>6}"
+        sep += f"  {'─' * 6}"
+        cost_hdr += f"  {'Sonnet $':>10}"
+        cost_sep += f"  {'─' * 10}"
+    if has_opus:
+        hdr += f"  {'Opus':>6}"
+        sep += f"  {'─' * 6}"
+        cost_hdr += f"  {'Opus $':>10}"
+        cost_sep += f"  {'─' * 10}"
+    print(hdr + cost_hdr + "  Keywords")
+    print(sep + cost_sep + f"  {'─' * 20}")
 
     for i, r in enumerate(rows, 1):
         desc_short = r.task_desc[:40]
         kw_info = f"{len(r.haiku.keywords_found)}/{len(r.expected_contains)}"
-        if r.haiku.keywords_missing:
+        if r.haiku.keywords_missing and not r.haiku.skipped:
             kw_info += f" miss: {', '.join(r.haiku.keywords_missing[:3])}"
 
-        print(
-            f"  {i:>3}  {desc_short:<40}  "
-            f"{_pass_str(r.haiku.passed):>15}  {_pass_str(r.sonnet.passed):>15}  "
-            f"${r.haiku.cost:>9.6f}  ${r.sonnet.cost:>9.6f}  {kw_info}"
-        )
+        line = f"  {i:>3}  {desc_short:<40}  {_status_str(r.haiku):>15}"
+        if has_sonnet:
+            line += f"  {_status_str(r.sonnet):>15}"
+        if has_opus:
+            line += f"  {_status_str(r.opus):>15}"
+        line += f"  {_cost_str(r.haiku)}"
+        if has_sonnet:
+            line += f"  {_cost_str(r.sonnet)}"
+        if has_opus:
+            line += f"  {_cost_str(r.opus)}"
+        line += f"  {kw_info}"
+        print(line)
 
     # Summary
-    total = len(rows)
-    haiku_pass = sum(1 for r in rows if r.haiku.passed)
-    sonnet_pass = sum(1 for r in rows if r.sonnet.passed)
-    haiku_rate = haiku_pass / total * 100
-    sonnet_rate = sonnet_pass / total * 100
-    haiku_cost = sum(r.haiku.cost for r in rows)
-    sonnet_cost = sum(r.sonnet.cost for r in rows)
-
-    print(f"\n{_BOLD}{'─' * 105}{_RESET}")
+    print(f"\n{_BOLD}{'─' * 120}{_RESET}")
     print(f"\n  {_BOLD}Summary{_RESET}")
-    print(f"  {'':>25}  {'Haiku':>10}  {'Sonnet':>10}")
-    print(f"  {'─' * 25}  {'─' * 10}  {'─' * 10}")
-    print(f"  {'Pass rate':>25}  {haiku_rate:>9.0f}%  {sonnet_rate:>9.0f}%")
-    print(f"  {'Total cost':>25}  ${haiku_cost:>9.6f}  ${sonnet_cost:>9.6f}")
 
-    if sonnet_cost > 0:
-        cost_ratio = haiku_cost / sonnet_cost * 100
-        print(f"  {'Haiku cost / Sonnet cost':>25}  {cost_ratio:>9.1f}%")
+    models: list[tuple[str, list[ModelResult | None]]] = [
+        ("Haiku", [r.haiku for r in rows]),
+    ]
+    if has_sonnet:
+        models.append(("Sonnet", [r.sonnet for r in rows]))
+    if has_opus:
+        models.append(("Opus", [r.opus for r in rows]))
+
+    hdr_line = f"  {'':>25}"
+    sep_line = f"  {'─' * 25}"
+    for name, _ in models:
+        hdr_line += f"  {name:>10}"
+        sep_line += f"  {'─' * 10}"
+    print(hdr_line)
+    print(sep_line)
+
+    # Pass rate (excluding skips)
+    rate_line = f"  {'Pass rate':>25}"
+    for _, results in models:
+        evaluated = [r for r in results if r is not None and not r.skipped]
+        if evaluated:
+            rate = sum(1 for r in evaluated if r.passed) / len(evaluated) * 100
+            rate_line += f"  {rate:>9.0f}%"
+        else:
+            rate_line += f"  {'--':>10}"
+    print(rate_line)
+
+    # Skipped count
+    skip_line = f"  {'Skipped':>25}"
+    any_skips = False
+    for _, results in models:
+        skipped = sum(1 for r in results if r is not None and r.skipped)
+        if skipped > 0:
+            any_skips = True
+        skip_line += f"  {skipped:>10}"
+    if any_skips:
+        print(skip_line)
+
+    # Total cost
+    cost_line = f"  {'Total cost':>25}"
+    for _, results in models:
+        total_cost = sum(r.cost for r in results if r is not None)
+        cost_line += f"  ${total_cost:>9.6f}"
+    print(cost_line)
 
     # Verdict
+    haiku_results = [r.haiku for r in rows]
+    haiku_evaluated = [r for r in haiku_results if not r.skipped]
+    if haiku_evaluated:
+        haiku_rate = sum(1 for r in haiku_evaluated if r.passed) / len(haiku_evaluated) * 100
+    else:
+        haiku_rate = 0.0
+
     print(f"\n  {_BOLD}Verdict{_RESET}")
     safe = haiku_rate >= 90
     symbol = "✓" if safe else "✗"
-    print(f"  Haiku pass rate ≥ 90%: {symbol} ({haiku_rate:.0f}%)")
+    print(f"  Haiku pass rate >= 90%: {symbol} ({haiku_rate:.0f}%)")
     if safe:
         print(f"  {_GREEN}LIGHT routing to Haiku is safe.{_RESET}")
     else:
-        failed = [r for r in rows if not r.haiku.passed]
+        failed = [r for r in rows if not r.haiku.passed and not r.haiku.skipped]
         print(f"  {_RED}LIGHT routing needs review. Failed tasks:{_RESET}")
         for r in failed:
             print(f"    - {r.task_desc} (missing: {', '.join(r.haiku.keywords_missing)})")
@@ -279,31 +412,40 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
 
 def print_json(rows: list[QualityRow]) -> None:
     """Print machine-readable JSON output."""
-    total = len(rows)
-    haiku_pass = sum(1 for r in rows if r.haiku.passed)
-    sonnet_pass = sum(1 for r in rows if r.sonnet.passed)
+    def _model_summary(results: list[ModelResult | None]) -> dict:
+        evaluated = [r for r in results if r is not None and not r.skipped]
+        skipped = sum(1 for r in results if r is not None and r.skipped)
+        return {
+            "pass_rate": sum(1 for r in evaluated if r.passed) / len(evaluated) if evaluated else None,
+            "total_cost": round(sum(r.cost for r in results if r is not None), 8),
+            "skipped": skipped,
+        }
+
+    def _model_task(r: ModelResult | None) -> dict | None:
+        if r is None:
+            return None
+        return {
+            "passed": r.passed,
+            "skipped": r.skipped,
+            "missing": r.keywords_missing,
+            "cost": round(r.cost, 8),
+            "output_tokens": r.output_tokens,
+        }
 
     output = {
         "summary": {
-            "total_tasks": total,
-            "haiku_pass_rate": haiku_pass / total,
-            "sonnet_pass_rate": sonnet_pass / total,
-            "haiku_total_cost": round(sum(r.haiku.cost for r in rows), 8),
-            "sonnet_total_cost": round(sum(r.sonnet.cost for r in rows), 8),
-            "light_routing_safe": haiku_pass / total >= 0.90,
+            "total_tasks": len(rows),
+            "haiku": _model_summary([r.haiku for r in rows]),
+            "sonnet": _model_summary([r.sonnet for r in rows]),
+            "opus": _model_summary([r.opus for r in rows]),
         },
         "tasks": [
             {
                 "task": r.task_desc,
                 "expected_keywords": r.expected_contains,
-                "haiku_passed": r.haiku.passed,
-                "haiku_missing": r.haiku.keywords_missing,
-                "haiku_cost": round(r.haiku.cost, 8),
-                "haiku_output_tokens": r.haiku.output_tokens,
-                "sonnet_passed": r.sonnet.passed,
-                "sonnet_missing": r.sonnet.keywords_missing,
-                "sonnet_cost": round(r.sonnet.cost, 8),
-                "sonnet_output_tokens": r.sonnet.output_tokens,
+                "haiku": _model_task(r.haiku),
+                "sonnet": _model_task(r.sonnet),
+                "opus": _model_task(r.opus),
             }
             for r in rows
         ],
@@ -318,12 +460,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="agentmux quality benchmark")
     parser.add_argument("--live", action="store_true", help="Run real API calls")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
+    parser.add_argument("--haiku-only", action="store_true", help="Only run Haiku")
+    parser.add_argument("--skip-sonnet", action="store_true", help="Skip Sonnet")
+    parser.add_argument("--skip-opus", action="store_true", help="Skip Opus")
     args = parser.parse_args()
 
+    skip_sonnet = args.skip_sonnet or args.haiku_only
+    skip_opus = args.skip_opus or args.haiku_only
+
     if args.live:
-        rows = asyncio.run(run_live())
+        rows = asyncio.run(run_live(skip_sonnet=skip_sonnet, skip_opus=skip_opus))
     else:
-        rows = run_dry()
+        rows = run_dry(skip_sonnet=skip_sonnet, skip_opus=skip_opus)
 
     if args.json:
         print_json(rows)
