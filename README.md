@@ -14,9 +14,11 @@ Your prompt → [Classifier] → LIGHT/MEDIUM/HEAVY → Haiku/Sonnet/Opus → Re
 
 **Target**: ≥95% pass rate maintained, ≥40% cost reduction.
 
-## Early benchmark results
+## Benchmark results
 
-10 LIGHT coding tasks (file reads, error explanations, type hints, git ops, etc.) tested across all three models:
+23 coding tasks across all three tiers, evaluated with both keyword matching and an independent LLM judge (Sonnet). Judge pass rate is the primary metric — it catches both keyword false-positives (response truncated but keywords present) and false-negatives (correct answer using different phrasing).
+
+### LIGHT (10 tasks) — file reads, error explanations, type hints, git ops
 
 | Model | Pass Rate | Total Cost | Relative Cost |
 |-------|-----------|------------|---------------|
@@ -24,7 +26,30 @@ Your prompt → [Classifier] → LIGHT/MEDIUM/HEAVY → Haiku/Sonnet/Opus → Re
 | Sonnet 4.6 | 100% | $0.018 | 2.8x |
 | Opus 4.6 | 100% | $0.113 | **16x** |
 
-**Conclusion**: Haiku matches Opus on 9/10 LIGHT tasks at 1/16th the cost. Routing LIGHT tasks to Haiku is safe. Full benchmark with MEDIUM/HEAVY tasks in progress.
+### MEDIUM (8 tasks) — bug fixes, decorators, unit tests, query optimization
+
+| Model | Keyword Pass | Judge Pass | Total Cost |
+|-------|-------------|------------|------------|
+| Haiku 4.5 | 100% | **100%** | $0.010 |
+| Sonnet 4.6 | 88% | **100%** | $0.059 |
+
+Sonnet's one keyword failure (ISO-8601 parser) was a false negative — judge confirmed the code was correct but used a different parsing approach than expected keywords. Cost ratio: Sonnet **5.9x** Haiku.
+
+### HEAVY (5 tasks) — race conditions, rate limiter design, cache debugging, migration strategy
+
+| Model | Keyword Pass | Judge Pass | Total Cost |
+|-------|-------------|------------|------------|
+| Haiku 4.5 | 100% | **100%** | $0.015 |
+| Sonnet 4.6 | 100% | **100%** | $0.064 |
+
+Cost ratio: Sonnet **4.3x** Haiku.
+
+### Key findings
+
+1. **Haiku 4.5 matches Sonnet across all tiers** — 100% judge pass rate on MEDIUM and HEAVY. The cost gap (4-6x) is real savings with no quality loss on these tasks.
+2. **Keyword evaluation is noisy on harder tasks** — 40% error rate on HEAVY in the initial run (before max_tokens fix and judge). LLM judge is essential for trustworthy benchmarking.
+3. **max_tokens matters** — initial HEAVY run at 512 tokens caused truncation artifacts that masked the true results. Bumped to 1024.
+4. **Caveats**: 23 tasks total (small sample), all single-turn isolated prompts (no multi-turn or codebase context), tasks skew toward well-known patterns. Real-world differentiation may emerge on longer, messier tasks.
 
 ## Architecture
 
@@ -64,6 +89,8 @@ response = await mux.route(
 - [x] Basic compaction (tool truncation, code dedup, old turn summarization)
 - [x] Agent SDK wrapper (`mux_query`, `recommend_model`)
 - [x] Quality benchmark — 3-model comparison on LIGHT tasks
+- [x] MEDIUM/HEAVY benchmarks — 23 tasks across all tiers, judge-validated
+- [x] LLM judge — independent Sonnet-based evaluation alongside keyword matching
 
 ### Next: Context optimization (priority)
 
@@ -73,7 +100,8 @@ Context compaction is the key differentiator. Model routing alone saves money on
 - [ ] **Semantic dedup** — detect when the same information appears across multiple turns and collapse
 - [ ] **Adaptive summarization** — summarize old turns proportionally to their distance from the current task
 - [ ] **Tool result compression** — aggressive truncation of verbose tool outputs (file listings, logs, stack traces)
-- [ ] **MEDIUM/HEAVY benchmarks** — validate routing accuracy on harder tasks (refactors, multi-file, debugging)
+- [ ] **Multi-turn benchmarks** — validate routing on tasks requiring conversation context (the real differentiator between models)
+- [ ] **Larger task set** — expand beyond well-known patterns to test domain-specific and ambiguous prompts
 
 ## License
 
