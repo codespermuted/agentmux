@@ -226,13 +226,17 @@ class ModelResult:
     """Result from one model on one task."""
 
     model_id: str
-    passed: bool
+    passed: bool  # keyword-based verdict
     keywords_found: list[str]
     keywords_missing: list[str]
     output_tokens: int
     cost: float
     response_text: str = ""
     skipped: bool = False
+    # Optional LLM-judge verdict — populated when --judge is used.
+    judge_passed: bool | None = None
+    judge_reason: str = ""
+    judge_cost: float = 0.0
 
 
 @dataclass
@@ -258,6 +262,76 @@ _RESET = "\033[0m"
 
 _DELAY_BETWEEN_CALLS = 3  # seconds between API calls
 _RETRY_DELAY = 10  # seconds to wait on 429/529 before single retry
+
+# ── LLM judge ───────────────────────────────────────────────────────────────
+
+_JUDGE_SYSTEM = (
+    "You are a strict but fair judge of coding assistant output. "
+    "You will be shown a task and a response. Decide whether the response "
+    "correctly and completely solves the task. Focus on substantive correctness "
+    "(does it actually do what was asked, with no bugs?), not on stylistic choices. "
+    "Ignore whether the response uses specific keywords — judge the actual behavior. "
+    "Reply in exactly this format:\n"
+    "VERDICT: PASS or VERDICT: FAIL\n"
+    "REASON: <one concise sentence>"
+)
+
+
+def _parse_judge_response(text: str) -> tuple[bool, str]:
+    """Extract VERDICT and REASON from a judge response."""
+    verdict_passed = False
+    reason = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.upper().startswith("VERDICT:"):
+            verdict_passed = "PASS" in line.upper()
+        elif line.upper().startswith("REASON:"):
+            reason = line.split(":", 1)[1].strip()
+    if not reason:
+        # Fallback: use the whole text as the reason
+        reason = text.strip().replace("\n", " ")[:200]
+    return verdict_passed, reason
+
+
+async def _judge_response(
+    judge_model: ModelSpec,
+    task_system: str,
+    task_prompt: str,
+    expected: list[str],
+    response_text: str,
+) -> tuple[bool | None, str, float]:
+    """Ask an LLM judge whether a response correctly solves the task.
+
+    Returns (passed, reason, cost). passed is None if the judge call errored.
+    """
+    import anthropic
+
+    judge_user = (
+        f"### Task (system prompt shown to assistant)\n{task_system}\n\n"
+        f"### User request\n{task_prompt}\n\n"
+        f"### Assistant response\n{response_text}\n\n"
+        f"### Signals of correctness (hints, not requirements)\n"
+        f"A correct answer typically mentions or implements: {', '.join(expected)}\n\n"
+        f"Now judge the response."
+    )
+
+    client = anthropic.AsyncAnthropic()
+    try:
+        response = await client.messages.create(
+            model=judge_model.model_id,
+            max_tokens=200,
+            system=_JUDGE_SYSTEM,
+            messages=[{"role": "user", "content": judge_user}],
+        )
+    except anthropic.APIStatusError:
+        return None, "judge call failed", 0.0
+
+    text = response.content[0].text
+    passed, reason = _parse_judge_response(text)
+    cost = judge_model.estimate_cost(
+        response.usage.input_tokens, response.usage.output_tokens
+    )
+    return passed, reason, cost
 
 
 def _skip_result(model: ModelSpec) -> ModelResult:
@@ -349,8 +423,13 @@ async def run_live(
     skip_sonnet: bool = False,
     skip_opus: bool = False,
     tier_filter: Tier | None = None,
+    judge_model: ModelSpec | None = None,
 ) -> list[QualityRow]:
-    """Run selected quality tasks against selected models sequentially."""
+    """Run selected quality tasks against selected models sequentially.
+
+    If judge_model is provided, each non-skipped response is also evaluated
+    by an LLM judge (independent from the keyword matcher).
+    """
     models_to_run: list[tuple[str, ModelSpec]] = [("haiku", HAIKU)]
     if not skip_sonnet:
         models_to_run.append(("sonnet", SONNET))
@@ -362,7 +441,8 @@ async def run_live(
     call_idx = 0
     rows: list[QualityRow] = []
 
-    print(f"\n{_BOLD}  Running {total_calls} API calls ({len(tasks)} tasks x {len(models_to_run)} models)...{_RESET}\n", flush=True)
+    judge_note = f" + LLM judge ({judge_model.model_id.split('-')[1]})" if judge_model else ""
+    print(f"\n{_BOLD}  Running {total_calls} API calls ({len(tasks)} tasks x {len(models_to_run)} models){judge_note}...{_RESET}\n", flush=True)
 
     for tier, desc, system, prompt, expected in tasks:
         results: dict[str, ModelResult] = {}
@@ -371,6 +451,26 @@ async def run_live(
             result = await _call_model(model, system, prompt, expected, call_idx, total_calls, desc)
             results[name] = result
             if call_idx < total_calls:
+                await asyncio.sleep(_DELAY_BETWEEN_CALLS)
+
+            # Optional LLM judge pass
+            if judge_model is not None and not result.skipped:
+                j_passed, j_reason, j_cost = await _judge_response(
+                    judge_model, system, prompt, expected, result.response_text
+                )
+                result.judge_passed = j_passed
+                result.judge_reason = j_reason
+                result.judge_cost = j_cost
+                label = model.model_id.split("-")[1].capitalize()
+                agree = (j_passed == result.passed)
+                if j_passed is None:
+                    tag = f"{_YELLOW}judge:ERR{_RESET}"
+                elif agree:
+                    tag = f"{_DIM}judge:{'PASS' if j_passed else 'FAIL'}{_RESET}"
+                else:
+                    # Disagreement — highlight
+                    tag = f"{_YELLOW}judge:{'PASS' if j_passed else 'FAIL'} (disagrees){_RESET}"
+                print(f"      └─ {label:<6} {tag}  {j_reason[:80]}", flush=True)
                 await asyncio.sleep(_DELAY_BETWEEN_CALLS)
 
         rows.append(QualityRow(
@@ -505,8 +605,8 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
     print(hdr_line)
     print(sep_line)
 
-    # Pass rate (excluding skips)
-    rate_line = f"  {'Pass rate':>25}"
+    # Pass rate — keyword-based (excluding skips)
+    rate_line = f"  {'Pass rate (keyword)':>25}"
     for _, results in models:
         evaluated = [r for r in results if r is not None and not r.skipped]
         if evaluated:
@@ -515,6 +615,31 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
         else:
             rate_line += f"  {'--':>10}"
     print(rate_line)
+
+    # Pass rate — LLM judge (if any judge results are present)
+    has_judge = any(
+        r is not None and r.judge_passed is not None
+        for _, results in models
+        for r in results
+    )
+    if has_judge:
+        rate_line = f"  {'Pass rate (judge)':>25}"
+        for _, results in models:
+            judged = [r for r in results if r is not None and r.judge_passed is not None]
+            if judged:
+                rate = sum(1 for r in judged if r.judge_passed) / len(judged) * 100
+                rate_line += f"  {rate:>9.0f}%"
+            else:
+                rate_line += f"  {'--':>10}"
+        print(rate_line)
+
+        # Disagreements between keyword and judge
+        dis_line = f"  {'Disagreements (kw vs j)':>25}"
+        for _, results in models:
+            judged = [r for r in results if r is not None and r.judge_passed is not None and not r.skipped]
+            disagreements = sum(1 for r in judged if r.passed != r.judge_passed)
+            dis_line += f"  {disagreements:>10}"
+        print(dis_line)
 
     # Skipped count
     skip_line = f"  {'Skipped':>25}"
@@ -527,12 +652,21 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
     if any_skips:
         print(skip_line)
 
-    # Total cost
+    # Total cost (model calls only)
     cost_line = f"  {'Total cost':>25}"
     for _, results in models:
         total_cost = sum(r.cost for r in results if r is not None)
         cost_line += f"  ${total_cost:>9.6f}"
     print(cost_line)
+
+    if has_judge:
+        judge_total = sum(
+            r.judge_cost
+            for _, results in models
+            for r in results
+            if r is not None
+        )
+        print(f"  {'Judge cost':>25}  ${judge_total:>9.6f} (across all models)")
 
     # Per-tier breakdown — this is the core routing hypothesis test.
     present_tiers = [t for t in (Tier.LIGHT, Tier.MEDIUM, Tier.HEAVY) if any(r.tier == t for r in rows)]
@@ -616,6 +750,24 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
         print(f"\n  {_DIM}Haiku failures ({len(failed)}):{_RESET}")
         for r in failed:
             print(f"    - [{r.tier.value.upper():<6}] {r.task_desc} (missing: {', '.join(r.haiku.keywords_missing)})")
+
+    # Judge vs keyword disagreements — the most actionable signal.
+    if has_judge:
+        print(f"\n  {_BOLD}Keyword ↔ Judge disagreements{_RESET}")
+        any_dis = False
+        for r in rows:
+            for label, mr in (("Haiku", r.haiku), ("Sonnet", r.sonnet), ("Opus", r.opus)):
+                if mr is None or mr.skipped or mr.judge_passed is None:
+                    continue
+                if mr.passed != mr.judge_passed:
+                    any_dis = True
+                    kw = "PASS" if mr.passed else "FAIL"
+                    ju = "PASS" if mr.judge_passed else "FAIL"
+                    color = _YELLOW
+                    print(f"    - [{r.tier.value.upper():<6}] {label:<6} {r.task_desc[:45]:<45}  "
+                          f"{color}kw={kw} judge={ju}{_RESET}  {mr.judge_reason[:80]}")
+        if not any_dis:
+            print(f"    {_DIM}(none — keyword and judge fully agree){_RESET}")
     print()
 
 
@@ -633,13 +785,18 @@ def print_json(rows: list[QualityRow]) -> None:
     def _model_task(r: ModelResult | None) -> dict | None:
         if r is None:
             return None
-        return {
+        out: dict = {
             "passed": r.passed,
             "skipped": r.skipped,
             "missing": r.keywords_missing,
             "cost": round(r.cost, 8),
             "output_tokens": r.output_tokens,
         }
+        if r.judge_passed is not None:
+            out["judge_passed"] = r.judge_passed
+            out["judge_reason"] = r.judge_reason
+            out["judge_cost"] = round(r.judge_cost, 8)
+        return out
 
     by_tier: dict[str, dict] = {}
     for t in (Tier.LIGHT, Tier.MEDIUM, Tier.HEAVY):
@@ -691,15 +848,32 @@ def main() -> None:
         choices=["light", "medium", "heavy"],
         help="Run only tasks of the given tier (default: all tiers)",
     )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Also run an LLM judge on each response (independent of keyword matching)",
+    )
+    parser.add_argument(
+        "--judge-model",
+        choices=["sonnet", "opus"],
+        default="sonnet",
+        help="Which model to use as the LLM judge (default: sonnet)",
+    )
     args = parser.parse_args()
 
     skip_sonnet = args.skip_sonnet or args.haiku_only
     skip_opus = args.skip_opus or args.haiku_only
     tier_filter = Tier(args.tier) if args.tier else None
+    judge_model = None
+    if args.judge:
+        judge_model = OPUS if args.judge_model == "opus" else SONNET
 
     if args.live:
         rows = asyncio.run(run_live(
-            skip_sonnet=skip_sonnet, skip_opus=skip_opus, tier_filter=tier_filter
+            skip_sonnet=skip_sonnet,
+            skip_opus=skip_opus,
+            tier_filter=tier_filter,
+            judge_model=judge_model,
         ))
     else:
         rows = run_dry(
