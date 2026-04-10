@@ -368,7 +368,7 @@ async def _call_model(
         try:
             response = await client.messages.create(
                 model=model.model_id,
-                max_tokens=512,
+                max_tokens=1024,
                 system=system,
                 messages=[{"role": "user", "content": prompt}],
             )
