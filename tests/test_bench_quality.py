@@ -14,15 +14,23 @@ from bench_quality import (
     QualityRow,
     run_dry,
 )
-from agentmux.config import HAIKU, SONNET
+from agentmux.config import HAIKU, SONNET, Tier
 
 
 def test_quality_tasks_count() -> None:
     assert len(QUALITY_TASKS) >= 10
 
 
+def test_quality_tasks_cover_all_tiers() -> None:
+    tiers_present = {t[0] for t in QUALITY_TASKS}
+    assert Tier.LIGHT in tiers_present
+    assert Tier.MEDIUM in tiers_present
+    assert Tier.HEAVY in tiers_present
+
+
 def test_quality_tasks_have_expected_keywords() -> None:
-    for desc, system, prompt, expected in QUALITY_TASKS:
+    for tier, desc, system, prompt, expected in QUALITY_TASKS:
+        assert isinstance(tier, Tier)
         assert len(expected) >= 2, f"Task '{desc}' needs at least 2 expected keywords"
         assert len(system) > 0
         assert len(prompt) > 0

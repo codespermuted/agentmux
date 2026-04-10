@@ -88,6 +88,37 @@ def test_uncertain_classification(prompt: str, desc: str) -> None:
     assert result is None, f"Expected None (uncertain) for '{desc}', got {result}"
 
 
+# ── MEDIUM tasks (rule-based should NOT return LIGHT; None is acceptable) ───
+# By design, the rule-based classifier never directly emits MEDIUM — MEDIUM
+# prompts fall through to the LLM fallback. The critical safety property is
+# that they are never misclassified as LIGHT (which would route to Haiku and
+# risk quality degradation on a task that needs Sonnet).
+
+MEDIUM_CASES: list[tuple[str, str]] = [
+    ("write unit tests for the UserService class", "write unit tests"),
+    ("fix the bug where login fails on empty password", "fix specific bug"),
+    ("add error handling to the payment processor", "add error handling"),
+    ("implement a retry decorator with exponential backoff", "implement decorator"),
+    ("review this pull request for issues", "code review"),
+    ("convert this class-based view to a function-based view", "single-file refactor"),
+    ("optimize this SQL query to avoid the N+1 problem", "query optimization"),
+    ("write a function that parses ISO-8601 date strings", "write function"),
+    ("fix the off-by-one error in the pagination logic", "fix off-by-one"),
+    ("add input validation to the API endpoint", "add validation"),
+]
+
+
+@pytest.mark.parametrize("prompt,desc", MEDIUM_CASES, ids=[c[1] for c in MEDIUM_CASES])
+def test_medium_not_classified_as_light(prompt: str, desc: str) -> None:
+    """MEDIUM prompts must never be classified as LIGHT (safety > savings)."""
+    result = classify_rule_based(prompt)
+    if result is not None:
+        assert result.tier != Tier.LIGHT, (
+            f"False negative! MEDIUM task '{desc}' classified as LIGHT — "
+            f"would route to Haiku and risk quality degradation."
+        )
+
+
 # ── Safety: no false negatives ──────────────────────────────────────────────
 
 
@@ -98,6 +129,16 @@ def test_no_heavy_classified_as_light() -> None:
         if result is not None:
             assert result.tier != Tier.LIGHT, (
                 f"False negative! '{desc}' classified as LIGHT"
+            )
+
+
+def test_no_medium_classified_as_light() -> None:
+    """Every known MEDIUM task must never be classified as LIGHT."""
+    for prompt, desc in MEDIUM_CASES:
+        result = classify_rule_based(prompt)
+        if result is not None:
+            assert result.tier != Tier.LIGHT, (
+                f"False negative! MEDIUM task '{desc}' classified as LIGHT"
             )
 
 

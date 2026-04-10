@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Quality benchmark: Haiku vs Sonnet vs Opus on LIGHT tasks.
+"""Quality benchmark: Haiku vs Sonnet vs Opus across LIGHT/MEDIUM/HEAVY tasks.
 
-Validates that routing LIGHT tasks to cheaper models doesn't degrade output quality.
+Validates the core agentmux routing hypothesis:
+  - LIGHT tasks → Haiku should match Sonnet/Opus (safe to route down)
+  - MEDIUM tasks → Haiku should start failing; Sonnet should pass (justifies Sonnet routing)
+  - HEAVY tasks → Haiku should fail often; Sonnet/Opus should pass
+
 Each task defines expected_contains keywords that a correct response must include.
+Keywords support `|` for synonyms (e.g., "retry|reattempt").
 
 Usage:
-    python benchmarks/bench_quality.py                  # dry-run (structure only)
-    python benchmarks/bench_quality.py --live            # real API calls (all 3 models)
-    python benchmarks/bench_quality.py --live --skip-opus # skip Opus
-    python benchmarks/bench_quality.py --live --haiku-only # Haiku only
-    python benchmarks/bench_quality.py --live --json      # machine-readable
+    python benchmarks/bench_quality.py                       # dry-run (structure only)
+    python benchmarks/bench_quality.py --live                # all tiers, all 3 models
+    python benchmarks/bench_quality.py --live --tier light   # only LIGHT tasks
+    python benchmarks/bench_quality.py --live --tier medium  # only MEDIUM tasks
+    python benchmarks/bench_quality.py --live --tier heavy   # only HEAVY tasks
+    python benchmarks/bench_quality.py --live --skip-opus    # skip Opus
+    python benchmarks/bench_quality.py --live --haiku-only   # Haiku only
+    python benchmarks/bench_quality.py --live --json         # machine-readable
 """
 
 from __future__ import annotations
@@ -23,71 +31,187 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from agentmux.config import HAIKU, SONNET, OPUS, ModelSpec
+from agentmux.config import HAIKU, SONNET, OPUS, ModelSpec, Tier
 
 # ── Quality tasks ───────────────────────────────────────────────────────────
-# (description, system, user_prompt, expected_contains)
+# (tier, description, system, user_prompt, expected_contains)
+#
+# Keywords support `|` for synonyms: "retry|reattempt" matches either word.
+# Be lenient on wording but strict on substantive content — we're testing
+# whether the model produced a correct answer, not whether it used exact phrasing.
 
-QUALITY_TASKS: list[tuple[str, str, str, list[str]]] = [
+QualityTask = tuple[Tier, str, str, str, list[str]]
+
+QUALITY_TASKS: list[QualityTask] = [
+    # ── LIGHT ────────────────────────────────────────────────────────────────
     (
+        Tier.LIGHT,
         "Read Python file and identify imports",
         "You are a code assistant.",
         "Here is a Python file:\n\n```python\nimport os\nimport sys\nfrom pathlib import Path\n\ndef main():\n    print(Path.cwd())\n```\n\nList all the imports in this file.",
         ["os", "sys", "pathlib", "Path"],
     ),
     (
+        Tier.LIGHT,
         "Explain a KeyError traceback",
         "You are a helpful coding assistant.",
         'Explain this error:\n\nTraceback (most recent call last):\n  File "app.py", line 12, in get_user\n    return users[user_id]\nKeyError: 42',
-        ["KeyError", "dictionary", "key", "42"],
+        ["KeyError", "dictionary|dict|mapping", "key", "42"],
     ),
     (
+        Tier.LIGHT,
         "Fix a typo in variable name",
         "You are a code assistant. Return only the corrected code.",
         "Fix the typo in this code:\n\n```python\ndef calculate(vlaue):\n    return vlaue * 2\n```",
         ["value", "def"],
     ),
     (
+        Tier.LIGHT,
         "Add type hints to a function",
         "You are a Python expert. Return the function with type hints added.",
         "Add type hints to this function:\n\n```python\ndef add(a, b):\n    return a + b\n```",
         ["int", "->"],
     ),
     (
+        Tier.LIGHT,
         "Interpret git diff output",
         "You are a git expert.",
         "Explain what this diff does:\n\n```diff\n--- a/config.py\n+++ b/config.py\n@@ -5,3 +5,4 @@\n DEBUG = False\n+TIMEOUT = 30\n PORT = 8080\n```",
         ["TIMEOUT", "30", "add"],
     ),
     (
+        Tier.LIGHT,
         "Explain what a shell command does",
         "You are a Linux expert.",
         "What does this command do?\n\nfind . -name '*.pyc' -delete",
         ["find", ".pyc", "delete"],
     ),
     (
+        Tier.LIGHT,
         "Identify a lint issue",
         "You are a code reviewer.",
         "What lint issue does this code have?\n\n```python\nimport os\nimport sys\n\ndef hello():\n    print('hello')\n```",
         ["unused", "import"],
     ),
     (
+        Tier.LIGHT,
         "Summarize a short function",
         "You are a code assistant.",
         "Summarize what this function does in one sentence:\n\n```python\ndef retry(fn, attempts=3):\n    for i in range(attempts):\n        try:\n            return fn()\n        except Exception:\n            if i == attempts - 1:\n                raise\n```",
         ["retry|reattempt|tries again", "exception|error"],
     ),
     (
+        Tier.LIGHT,
         "Explain a git merge conflict marker",
         "You are a git expert.",
         "What do these markers mean in a file?\n\n```\n<<<<<<< HEAD\nprint('hello')\n=======\nprint('world')\n>>>>>>> feature-branch\n```",
         ["conflict", "HEAD", "merge"],
     ),
     (
+        Tier.LIGHT,
         "Parse a simple JSON config",
         "You are a helpful assistant.",
         'What port and host does this config specify?\n\n```json\n{"server": {"host": "0.0.0.0", "port": 3000}, "debug": true}\n```',
         ["0.0.0.0", "3000"],
+    ),
+
+    # ── MEDIUM ───────────────────────────────────────────────────────────────
+    # Tasks that require actual reasoning, code generation, or bug-finding.
+    # Haiku should start to struggle here; Sonnet should pass reliably.
+    (
+        Tier.MEDIUM,
+        "Fix an off-by-one bug in pagination",
+        "You are a senior Python engineer. Return the corrected function only.",
+        "This function is supposed to return page N of `items` (1-indexed, page_size items per page), but has a bug. Fix it:\n\n```python\ndef paginate(items, page, page_size):\n    start = page * page_size\n    end = start + page_size\n    return items[start:end]\n```",
+        ["page - 1|page-1|(page - 1)|page -1", "page_size", "start"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Write a retry decorator with exponential backoff",
+        "You are a senior Python engineer. Return only the code.",
+        "Write a Python decorator `retry(max_attempts=3, base_delay=1.0)` that retries the wrapped function on exception, sleeping `base_delay * 2**attempt` seconds between attempts. Raise the last exception if all attempts fail.",
+        ["def retry", "max_attempts", "2 **|2**|pow(2", "sleep", "raise"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Write a unit test for a pure function",
+        "You are a test engineer. Return only the test code using pytest.",
+        "Write pytest unit tests for this function. Cover: empty list, single element, multiple elements, and negative numbers.\n\n```python\ndef max_abs(nums):\n    return max(abs(n) for n in nums) if nums else 0\n```",
+        ["def test_", "assert", "max_abs", "[]|empty", "-"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Identify an N+1 query bug",
+        "You are a database performance expert.",
+        "What performance bug does this Django code have, and how would you fix it?\n\n```python\ndef list_posts_with_authors():\n    posts = Post.objects.all()\n    return [(p.title, p.author.name) for p in posts]\n```",
+        ["N+1|n+1|n plus one", "select_related|prefetch_related|join", "author"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Fix a mutable default argument bug",
+        "You are a Python expert. Return the fixed function.",
+        "This function has a subtle bug. Identify and fix it:\n\n```python\ndef append_item(item, target=[]):\n    target.append(item)\n    return target\n```",
+        ["None", "target is None|if not target|if target is None", "[]|list()"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Convert a class-based view to function-based",
+        "You are a Django expert. Return only the converted code.",
+        "Convert this Django class-based view to a function-based view with the same behavior:\n\n```python\nfrom django.views.generic import ListView\nfrom .models import Article\n\nclass ArticleListView(ListView):\n    model = Article\n    template_name = 'articles/list.html'\n    context_object_name = 'articles'\n```",
+        ["def", "render", "Article.objects", "articles/list.html", "articles"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Add input validation to a function",
+        "You are a Python engineer. Return the updated function with validation.",
+        "Add input validation to this function. It should raise ValueError if email is empty or missing '@', and if age is negative or > 150:\n\n```python\ndef create_user(email, age):\n    return {'email': email, 'age': age}\n```",
+        ["ValueError", "raise", "@", "age"],
+    ),
+    (
+        Tier.MEDIUM,
+        "Parse ISO-8601 date strings",
+        "You are a Python engineer. Return only the function.",
+        "Write a Python function `parse_iso8601(s: str) -> datetime` that parses ISO-8601 date strings like '2026-04-10T14:30:00Z' and '2026-04-10T14:30:00+09:00'. Use the standard library only.",
+        ["def parse_iso8601", "datetime", "fromisoformat|strptime", "return"],
+    ),
+
+    # ── HEAVY ────────────────────────────────────────────────────────────────
+    # Multi-step design or subtle debugging. Haiku is expected to fail often;
+    # Sonnet should pass most; Opus should pass all.
+    (
+        Tier.HEAVY,
+        "Debug a subtle race condition",
+        "You are a concurrency expert.",
+        "This Python code has a race condition. Explain what it is and how to fix it:\n\n```python\nimport threading\n\ncounter = 0\n\ndef increment():\n    global counter\n    for _ in range(100000):\n        counter += 1\n\nthreads = [threading.Thread(target=increment) for _ in range(10)]\nfor t in threads: t.start()\nfor t in threads: t.stop() if False else t.join()\nprint(counter)\n```",
+        ["race condition|not atomic|non-atomic", "lock|Lock|mutex", "counter += 1|read-modify-write|GIL"],
+    ),
+    (
+        Tier.HEAVY,
+        "Design a rate limiter",
+        "You are a distributed systems engineer.",
+        "Design a token bucket rate limiter in Python. Requirements: N tokens per second refill rate, max burst of B tokens, thread-safe, and a `try_acquire(n=1) -> bool` method. Return the full class implementation.",
+        ["class", "token", "lock|Lock", "time", "refill|add|update", "try_acquire"],
+    ),
+    (
+        Tier.HEAVY,
+        "Refactor nested callbacks to async/await",
+        "You are a senior JavaScript engineer. Return only the refactored code.",
+        "Refactor this callback-based Node.js code to use async/await with proper error handling:\n\n```js\nfunction loadUserData(userId, cb) {\n  db.getUser(userId, (err, user) => {\n    if (err) return cb(err);\n    db.getPosts(user.id, (err, posts) => {\n      if (err) return cb(err);\n      db.getComments(posts[0].id, (err, comments) => {\n        if (err) return cb(err);\n        cb(null, { user, posts, comments });\n      });\n    });\n  });\n}\n```",
+        ["async", "await", "try", "catch|throw", "getUser", "getPosts", "getComments"],
+    ),
+    (
+        Tier.HEAVY,
+        "Identify multiple bugs in a cache implementation",
+        "You are a senior engineer. List each bug and its fix.",
+        "This LRU cache has multiple bugs. Find at least 2:\n\n```python\nclass LRUCache:\n    def __init__(self, capacity):\n        self.capacity = capacity\n        self.cache = {}\n\n    def get(self, key):\n        if key in self.cache:\n            return self.cache[key]\n        return -1\n\n    def put(self, key, value):\n        if len(self.cache) >= self.capacity:\n            self.cache.pop(next(iter(self.cache)))\n        self.cache[key] = value\n```",
+        ["LRU|least recently used|recency|order", "get|access", "OrderedDict|move_to_end|update order"],
+    ),
+    (
+        Tier.HEAVY,
+        "Design a database migration strategy",
+        "You are a senior backend engineer.",
+        "We need to rename a column `user_email` to `email` on a `users` table with 50M rows in a live PostgreSQL database with zero downtime. Describe the migration steps in order, and explain why each step is necessary.",
+        ["add|create", "dual write|backfill|both columns", "deploy|rollout", "drop|remove", "downtime|zero"],
     ),
 ]
 
@@ -115,6 +239,7 @@ class ModelResult:
 class QualityRow:
     """Quality comparison for a single task across all models."""
 
+    tier: Tier
     task_desc: str
     expected_contains: list[str]
     haiku: ModelResult
@@ -212,25 +337,34 @@ async def _call_model(
     )
 
 
+def _filter_tasks(tier_filter: Tier | None) -> list[QualityTask]:
+    """Return tasks matching the tier filter (or all if None)."""
+    if tier_filter is None:
+        return QUALITY_TASKS
+    return [t for t in QUALITY_TASKS if t[0] == tier_filter]
+
+
 async def run_live(
     *,
     skip_sonnet: bool = False,
     skip_opus: bool = False,
+    tier_filter: Tier | None = None,
 ) -> list[QualityRow]:
-    """Run all quality tasks against selected models sequentially."""
+    """Run selected quality tasks against selected models sequentially."""
     models_to_run: list[tuple[str, ModelSpec]] = [("haiku", HAIKU)]
     if not skip_sonnet:
         models_to_run.append(("sonnet", SONNET))
     if not skip_opus:
         models_to_run.append(("opus", OPUS))
 
-    total_calls = len(QUALITY_TASKS) * len(models_to_run)
+    tasks = _filter_tasks(tier_filter)
+    total_calls = len(tasks) * len(models_to_run)
     call_idx = 0
     rows: list[QualityRow] = []
 
-    print(f"\n{_BOLD}  Running {total_calls} API calls ({len(QUALITY_TASKS)} tasks x {len(models_to_run)} models)...{_RESET}\n", flush=True)
+    print(f"\n{_BOLD}  Running {total_calls} API calls ({len(tasks)} tasks x {len(models_to_run)} models)...{_RESET}\n", flush=True)
 
-    for desc, system, prompt, expected in QUALITY_TASKS:
+    for tier, desc, system, prompt, expected in tasks:
         results: dict[str, ModelResult] = {}
         for name, model in models_to_run:
             call_idx += 1
@@ -240,6 +374,7 @@ async def run_live(
                 await asyncio.sleep(_DELAY_BETWEEN_CALLS)
 
         rows.append(QualityRow(
+            tier=tier,
             task_desc=desc,
             expected_contains=expected,
             haiku=results["haiku"],
@@ -265,11 +400,17 @@ def _dry_model_result(model: ModelSpec, expected: list[str]) -> ModelResult:
     )
 
 
-def run_dry(*, skip_sonnet: bool = False, skip_opus: bool = False) -> list[QualityRow]:
+def run_dry(
+    *,
+    skip_sonnet: bool = False,
+    skip_opus: bool = False,
+    tier_filter: Tier | None = None,
+) -> list[QualityRow]:
     """Return placeholder rows without API calls."""
     rows: list[QualityRow] = []
-    for desc, _system, _prompt, expected in QUALITY_TASKS:
+    for tier, desc, _system, _prompt, expected in _filter_tasks(tier_filter):
         rows.append(QualityRow(
+            tier=tier,
             task_desc=desc,
             expected_contains=expected,
             haiku=_dry_model_result(HAIKU, expected),
@@ -307,8 +448,8 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
     print(f"{_BOLD}{'=' * 120}{_RESET}\n")
 
     # Table header
-    hdr = f"  {'#':>3}  {'Task':<40}  {'Haiku':>6}"
-    sep = f"  {'─' * 3}  {'─' * 40}  {'─' * 6}"
+    hdr = f"  {'#':>3}  {'Tier':<6}  {'Task':<40}  {'Haiku':>6}"
+    sep = f"  {'─' * 3}  {'─' * 6}  {'─' * 40}  {'─' * 6}"
     cost_hdr = f"  {'Haiku $':>10}"
     cost_sep = f"  {'─' * 10}"
     if has_sonnet:
@@ -326,11 +467,12 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
 
     for i, r in enumerate(rows, 1):
         desc_short = r.task_desc[:40]
+        tier_short = r.tier.value.upper()[:6]
         kw_info = f"{len(r.haiku.keywords_found)}/{len(r.expected_contains)}"
         if r.haiku.keywords_missing and not r.haiku.skipped:
             kw_info += f" miss: {', '.join(r.haiku.keywords_missing[:3])}"
 
-        line = f"  {i:>3}  {desc_short:<40}  {_status_str(r.haiku):>15}"
+        line = f"  {i:>3}  {tier_short:<6}  {desc_short:<40}  {_status_str(r.haiku):>15}"
         if has_sonnet:
             line += f"  {_status_str(r.sonnet):>15}"
         if has_opus:
@@ -392,25 +534,88 @@ def print_report(rows: list[QualityRow], *, is_dry: bool) -> None:
         cost_line += f"  ${total_cost:>9.6f}"
     print(cost_line)
 
-    # Verdict
-    haiku_results = [r.haiku for r in rows]
-    haiku_evaluated = [r for r in haiku_results if not r.skipped]
-    if haiku_evaluated:
-        haiku_rate = sum(1 for r in haiku_evaluated if r.passed) / len(haiku_evaluated) * 100
-    else:
-        haiku_rate = 0.0
+    # Per-tier breakdown — this is the core routing hypothesis test.
+    present_tiers = [t for t in (Tier.LIGHT, Tier.MEDIUM, Tier.HEAVY) if any(r.tier == t for r in rows)]
+    if present_tiers:
+        print(f"\n  {_BOLD}Pass rate by tier{_RESET}")
+        hdr_line = f"  {'Tier':>10}  {'N':>3}"
+        for name, _ in models:
+            hdr_line += f"  {name:>10}"
+        print(hdr_line)
+        print(f"  {'─' * 10}  {'─' * 3}" + "".join(f"  {'─' * 10}" for _ in models))
+        for t in present_tiers:
+            tier_rows = [r for r in rows if r.tier == t]
+            line = f"  {t.value.upper():>10}  {len(tier_rows):>3}"
+            for name, _ in models:
+                attr = name.lower()
+                results = [getattr(r, attr) for r in tier_rows]
+                evaluated = [r for r in results if r is not None and not r.skipped]
+                if evaluated:
+                    rate = sum(1 for r in evaluated if r.passed) / len(evaluated) * 100
+                    line += f"  {rate:>9.0f}%"
+                else:
+                    line += f"  {'--':>10}"
+            print(line)
 
+    # Verdict — tier-aware routing safety check
     print(f"\n  {_BOLD}Verdict{_RESET}")
-    safe = haiku_rate >= 90
-    symbol = "✓" if safe else "✗"
-    print(f"  Haiku pass rate >= 90%: {symbol} ({haiku_rate:.0f}%)")
-    if safe:
-        print(f"  {_GREEN}LIGHT routing to Haiku is safe.{_RESET}")
-    else:
-        failed = [r for r in rows if not r.haiku.passed and not r.haiku.skipped]
-        print(f"  {_RED}LIGHT routing needs review. Failed tasks:{_RESET}")
+
+    def _rate(results: list[ModelResult | None]) -> float | None:
+        evaluated = [r for r in results if r is not None and not r.skipped]
+        if not evaluated:
+            return None
+        return sum(1 for r in evaluated if r.passed) / len(evaluated) * 100
+
+    # LIGHT: Haiku must be ≥90% (routing-down hypothesis)
+    light_rows = [r for r in rows if r.tier == Tier.LIGHT]
+    if light_rows:
+        haiku_light = _rate([r.haiku for r in light_rows])
+        if haiku_light is not None:
+            ok = haiku_light >= 90
+            sym = "✓" if ok else "✗"
+            color = _GREEN if ok else _RED
+            print(f"  {sym} LIGHT → Haiku pass rate: {color}{haiku_light:.0f}%{_RESET} (target ≥90%)")
+
+    # MEDIUM: Sonnet must be ≥90%; Haiku dropoff is expected (validates MEDIUM tier exists).
+    medium_rows = [r for r in rows if r.tier == Tier.MEDIUM]
+    if medium_rows and any(r.sonnet is not None for r in medium_rows):
+        sonnet_med = _rate([r.sonnet for r in medium_rows])
+        haiku_med = _rate([r.haiku for r in medium_rows])
+        if sonnet_med is not None:
+            ok = sonnet_med >= 90
+            sym = "✓" if ok else "✗"
+            color = _GREEN if ok else _RED
+            print(f"  {sym} MEDIUM → Sonnet pass rate: {color}{sonnet_med:.0f}%{_RESET} (target ≥90%)")
+        if haiku_med is not None:
+            gap = (sonnet_med - haiku_med) if sonnet_med is not None else 0
+            msg = f"  ℹ MEDIUM → Haiku pass rate: {haiku_med:.0f}%"
+            if sonnet_med is not None:
+                msg += f" (gap vs Sonnet: {gap:+.0f}pp — larger gap justifies MEDIUM tier)"
+            print(msg)
+
+    # HEAVY: Sonnet must be ≥90%; Haiku should fail often (validates HEAVY tier exists).
+    heavy_rows = [r for r in rows if r.tier == Tier.HEAVY]
+    if heavy_rows and any(r.sonnet is not None for r in heavy_rows):
+        sonnet_heavy = _rate([r.sonnet for r in heavy_rows])
+        haiku_heavy = _rate([r.haiku for r in heavy_rows])
+        if sonnet_heavy is not None:
+            ok = sonnet_heavy >= 90
+            sym = "✓" if ok else "✗"
+            color = _GREEN if ok else _RED
+            print(f"  {sym} HEAVY → Sonnet pass rate: {color}{sonnet_heavy:.0f}%{_RESET} (target ≥90%)")
+        if haiku_heavy is not None:
+            msg = f"  ℹ HEAVY → Haiku pass rate: {haiku_heavy:.0f}%"
+            if sonnet_heavy is not None:
+                gap = sonnet_heavy - haiku_heavy
+                msg += f" (gap vs Sonnet: {gap:+.0f}pp)"
+            print(msg)
+
+    # Per-task failures
+    failed = [r for r in rows if not r.haiku.passed and not r.haiku.skipped]
+    if failed:
+        print(f"\n  {_DIM}Haiku failures ({len(failed)}):{_RESET}")
         for r in failed:
-            print(f"    - {r.task_desc} (missing: {', '.join(r.haiku.keywords_missing)})")
+            print(f"    - [{r.tier.value.upper():<6}] {r.task_desc} (missing: {', '.join(r.haiku.keywords_missing)})")
     print()
 
 
@@ -436,6 +641,18 @@ def print_json(rows: list[QualityRow]) -> None:
             "output_tokens": r.output_tokens,
         }
 
+    by_tier: dict[str, dict] = {}
+    for t in (Tier.LIGHT, Tier.MEDIUM, Tier.HEAVY):
+        tier_rows = [r for r in rows if r.tier == t]
+        if not tier_rows:
+            continue
+        by_tier[t.value] = {
+            "n": len(tier_rows),
+            "haiku": _model_summary([r.haiku for r in tier_rows]),
+            "sonnet": _model_summary([r.sonnet for r in tier_rows]),
+            "opus": _model_summary([r.opus for r in tier_rows]),
+        }
+
     output = {
         "summary": {
             "total_tasks": len(rows),
@@ -443,8 +660,10 @@ def print_json(rows: list[QualityRow]) -> None:
             "sonnet": _model_summary([r.sonnet for r in rows]),
             "opus": _model_summary([r.opus for r in rows]),
         },
+        "by_tier": by_tier,
         "tasks": [
             {
+                "tier": r.tier.value,
                 "task": r.task_desc,
                 "expected_keywords": r.expected_contains,
                 "haiku": _model_task(r.haiku),
@@ -467,15 +686,25 @@ def main() -> None:
     parser.add_argument("--haiku-only", action="store_true", help="Only run Haiku")
     parser.add_argument("--skip-sonnet", action="store_true", help="Skip Sonnet")
     parser.add_argument("--skip-opus", action="store_true", help="Skip Opus")
+    parser.add_argument(
+        "--tier",
+        choices=["light", "medium", "heavy"],
+        help="Run only tasks of the given tier (default: all tiers)",
+    )
     args = parser.parse_args()
 
     skip_sonnet = args.skip_sonnet or args.haiku_only
     skip_opus = args.skip_opus or args.haiku_only
+    tier_filter = Tier(args.tier) if args.tier else None
 
     if args.live:
-        rows = asyncio.run(run_live(skip_sonnet=skip_sonnet, skip_opus=skip_opus))
+        rows = asyncio.run(run_live(
+            skip_sonnet=skip_sonnet, skip_opus=skip_opus, tier_filter=tier_filter
+        ))
     else:
-        rows = run_dry(skip_sonnet=skip_sonnet, skip_opus=skip_opus)
+        rows = run_dry(
+            skip_sonnet=skip_sonnet, skip_opus=skip_opus, tier_filter=tier_filter
+        )
 
     if args.json:
         print_json(rows)
